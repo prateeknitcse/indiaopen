@@ -43,6 +43,7 @@ const schema = z.object({
   KEEP_GAMES: int(3, 2, 1000),
   REDIS_URL: optional,
   INSTANCE_ID: optional,
+  WS_MAX_PER_IP: int(500, 1, 1_000_000),
   LLM_PROVIDER: optional,
   LLM_API_KEY: optional,
   LLM_MODEL: optional,

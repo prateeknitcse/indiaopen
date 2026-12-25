@@ -73,7 +73,7 @@ export async function createApp(config: Config): Promise<App> {
   const llm = new LlmClient(providerSpecs(config), { timeoutMs: config.LLM_TIMEOUT_MS, dailyLimit: config.LLM_DAILY_LIMIT });
   log.info('ai providers', { providers: llm.stats().providers.map((p) => `${p.name}:${p.model}`), enabled: llm.enabled });
 
-  const hub = new Hub({ redis, instanceId, trustProxy: !!config.TRUST_PROXY });
+  const hub = new Hub({ redis, instanceId, trustProxy: !!config.TRUST_PROXY, maxConnectionsPerIp: config.WS_MAX_PER_IP });
   const push = await PushService.create(repo, config).catch((err) => {
     log.warn('push notifications disabled', { error: (err as Error).message });
     return null;
