@@ -11,3 +11,4 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 web/dev-dist/
+e2e-screenshots/
