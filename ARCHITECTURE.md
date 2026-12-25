@@ -160,7 +160,7 @@ Innings summaries use the same facts-plus-verification approach and require exac
 - **One simulator**: a leader lease (`SET leader:match:demo <id> NX PX 9000`, renewed every 3 s with a compare-and-renew script). Only the leader produces balls and settles predictions. A new leader reloads state from Postgres before producing, and the `(match_id, seq)` primary key stops a split brain from writing the same seq twice. Admin `simulate` commands that land on a follower are forwarded to the leader over the bus.
 - **Shared limits and presence**: the chat, login and Ask rate limits use a Redis sorted set (one Lua script for check-and-reserve), and viewer counts are summed across instances.
 
-Tested: 50 clients split across both instances receive every ball; after stopping the leader, the other instance took over the lease and the ball log continued with no sequence gap; the full browser smoke test passes through nginx. A graceful stop releases the lease, so the follower takes over at its next renewal tick (at most 3 s). After a crash it waits for the 9-second lease to expire, so balls pause for up to about 12 seconds during that failover.
+Tested: 50 clients split across both instances receive every ball; after `docker compose stop` on the leader, the other instance produced the next ball 3.1 seconds later (including the container's own shutdown) and the ball log continued with no sequence gap; the full browser smoke test passes through nginx. A graceful stop releases the lease, so the follower takes over at its next renewal tick (at most 3 s). After a crash it waits for the 9-second lease to expire, so balls pause for up to about 12 seconds during that failover.
 
 ## What breaks first at 100,000 fans
 
