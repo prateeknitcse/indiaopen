@@ -32,6 +32,7 @@ export function Scoreboard({ snapshot, balls, result }: Props) {
 
   const s = latest.score;
   const overBalls = gameBalls.filter((b) => b.innings === latest.innings && b.over === latest.over);
+  const overRuns = overBalls.reduce((sum, b) => sum + b.runs, 0);
   const inningsBreak = latest.inningsComplete && latest.innings === 1;
   const finished = latest.matchComplete;
   const firstInnings = latest.innings === 2 ? (first ?? null) : null;
@@ -125,7 +126,9 @@ export function Scoreboard({ snapshot, balls, result }: Props) {
             </li>
           ))}
         </ol>
-        <span className="over-runs">{overBalls.reduce((sum, b) => sum + b.runs, 0)} runs</span>
+        <span className="over-runs">
+          {overRuns} run{overRuns === 1 ? '' : 's'}
+        </span>
       </div>
     </section>
   );
