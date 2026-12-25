@@ -22,8 +22,11 @@ const PROFANITY = [
   'bhosdika', 'bhosdi', 'bhosda', 'bsdk', 'chutiya', 'chutia', 'chootiya', 'chutiye', 'chut', 'gandu', 'gaandu',
   'gand', 'gaand', 'harami', 'haramkhor', 'haraamzada', 'randi', 'rundi', 'lund', 'lauda', 'lavda', 'lawda', 'loda',
   'lodu', 'jhaat', 'jhatu', 'tatti', 'kamina', 'kamine', 'kaminey', 'kutta', 'kutte', 'kutti', 'kuttiya', 'suar',
-  'bkl', 'mkc', 'tmkc',
+  'bkl', 'mkc', 'tmkc', 'stfu', 'gtfo',
 ];
+
+// Masked swear words such as "f***", "sh*t", "b!tch" (checked on the raw text, before symbols are stripped).
+const MASKED = /(?<![a-z])(f[*#@$%!]{2,}(k(ing|er|ed)?)?|f[*#@$%!]+c?k(ing|er|ed)?|sh[*#@$%!]+t|b[*#@$%!]+tch|c[*#@$%!]+nt|a[*#@$%!]+hole|mother[*#@$%!]+\w*)(?![a-z])/i;
 
 // Short forms such as "bc" are left to the model: they also mean "because" in everyday texting.
 const SLURS = ['nigger', 'nigga', 'faggot', 'fag', 'retard', 'retarded', 'tranny', 'paki', 'katua', 'katwa', 'chamar', 'bhangi', 'chinki', 'jihadi'];
@@ -31,8 +34,11 @@ const SLURS = ['nigger', 'nigga', 'faggot', 'fag', 'retard', 'retarded', 'tranny
 const HARASSMENT = [
   /\b(you|u|ur|youre|you are|your|ye|tu|tum|tera|teri)\s+(are\s+|r\s+|is\s+|ek\s+)?(a\s+|an\s+|such\s+a\s+)?(idiot|moron|stupid|dumb|loser|scum|trash|garbage|pig|dog|donkey|clown|joker|useless|worthless|pathetic|ugly|fool|gadha|ullu|pagal)\b/,
   /\b(idiot|moron|loser|scum|stupid|bloody fool)\s+(fan|fans|umpire|ump|guy|people)\b/,
+  /\b(umpire|ump|bowler|batter|batsman|captain|keeper|fan|fans|he|she|they|this guy|that guy|ur mom|your mom)\s+(is|are)\s+(an?\s+|such\s+an?\s+)?(idiot|moron|stupid|dumb|loser|scum|clown|joker|fool|retard|pig|donkey)\b/,
   /\bshut\s+up\b/,
   /\bget\s+lost\b/,
+  /\bgo\s+to\s+hell\b/,
+  /\b(you|u)\s+suck\b/,
 ];
 
 const THREATS = [
@@ -71,6 +77,7 @@ export function normalizedVariants(text: string): string[] {
 
 /** Layer 1. Returns a block verdict for clear abuse, otherwise null (meaning "no objection"). */
 export function localModeration(text: string): ModerationVerdict | null {
+  if (MASKED.test(text)) return { allowed: false, category: 'profanity', reason: 'abusive language', layer: 'local' };
   const variants = normalizedVariants(text);
   const tokens = new Set(variants.flatMap((v) => v.split(' ')));
   for (const word of SLURS) {

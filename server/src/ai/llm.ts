@@ -42,6 +42,8 @@ const BUDGET_SHARE: Record<Purpose, number> = { commentary: 0.55, summary: 0.7, 
 class ProviderState {
   model: string;
   modelResolved = false;
+  /** Turned off if the provider rejects response_format; prompts already ask for JSON and parsing is lenient. */
+  jsonMode = true;
   cooldownUntil = 0;
   dayKey = '';
   dayCount = 0;
@@ -261,7 +263,7 @@ export class LlmClient {
       [p.spec.maxTokensField]: req.maxTokens ?? 600,
       ...p.spec.extraBody,
     };
-    if (req.json) body.response_format = { type: 'json_object' };
+    if (req.json && p.jsonMode) body.response_format = { type: 'json_object' };
     p.calls += 1;
     p.dayCount += 1;
     try {
@@ -311,6 +313,11 @@ export class LlmClient {
     const extraKeys = Object.keys(p.spec.extraBody);
     if (allowRecovery && status === 400 && extraKeys.some((k) => detail.includes(k))) {
       p.spec.extraBody = {};
+      return this.call(p, req, false);
+    }
+    // JSON mode not supported by this model: continue without it.
+    if (allowRecovery && status === 400 && req.json && p.jsonMode && /response_format|json/i.test(detail)) {
+      p.jsonMode = false;
       return this.call(p, req, false);
     }
     // Retired or unknown model: ask the provider which models exist and pick one.

@@ -150,13 +150,40 @@ describe('commentary guardrails', () => {
 
 describe('moderation', () => {
   it('blocks abuse locally, including obfuscation and Hinglish', () => {
-    for (const t of ['you are an idiot', 'F U C K', 'f.u.c.k off', 'sh1t team', 'chut1ya', 'BEHENCHOD', 'i will kill you', 'kys', 'fuuuuck', 'go die']) {
+    for (const t of [
+      'you are an idiot',
+      'F U C K',
+      'f.u.c.k off',
+      'f*** you',
+      'what a sh*t umpire',
+      'sh1t team',
+      'chut1ya',
+      'BEHENCHOD',
+      'i will kill you',
+      'kys',
+      'fuuuuck',
+      'go die',
+      'the umpire is a clown',
+      'go to hell',
+      'stfu',
+    ]) {
       expect(localModeration(t), t).not.toBeNull();
     }
   });
 
   it('allows cricket banter and criticism', () => {
-    for (const t of ['He killed that ball!', 'Worst over ever, drop him', 'What a shot', 'bc he is in form', 'Scunthorpe fans say hi', 'Classic Pai, assassin with the new ball', 'Gandhi Nagar crowd is loud']) {
+    for (const t of [
+      'He killed that ball!',
+      'Worst over ever, drop him',
+      'What a shot',
+      'bc he is in form',
+      'Scunthorpe fans say hi',
+      'Classic Pai, assassin with the new ball',
+      'Gandhi Nagar crowd is loud',
+      'Desai* 45 (33) on strike',
+      'Chef!! cooking with that cover drive',
+      'Hell of a catch',
+    ]) {
       expect(localModeration(t), t).toBeNull();
     }
   });
@@ -299,6 +326,13 @@ describe('llm client', () => {
     );
     expect((await llm.chat({ purpose: 'ask', system: 's', user: 'u' }))?.text).toBe('ok:gemini-9.0-flash-lite');
     expect(calls.map((c) => c.url.split('/').pop())).toEqual(['completions', 'models', 'completions']);
+  });
+
+  it('retries without JSON mode when the model does not support it', async () => {
+    const { llm, calls } = fakeLlm((body) => (body.response_format ? { status: 400, text: 'response_format json_object is not supported' } : completion('{"ok":true}')));
+    expect((await llm.chat({ purpose: 'ask', system: 's', user: 'u', json: true }))?.text).toBe('{"ok":true}');
+    await llm.chat({ purpose: 'ask', system: 's', user: 'u', json: true });
+    expect(calls.map((c) => !!c.body.response_format)).toEqual([true, false, false]);
   });
 
   it('drops unsupported extra options and retries once', async () => {
