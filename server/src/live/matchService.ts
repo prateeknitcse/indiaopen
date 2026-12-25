@@ -97,19 +97,38 @@ export class MatchService {
     await this.chain.catch(() => undefined);
   }
 
+  /**
+   * Creates the game row if needed and returns the setup that is actually stored. If two instances
+   * (or a retry) race, the database row wins, so memory and storage always agree on the toss.
+   */
+  private async ensureGame(game: number): Promise<GameSetup> {
+    const existing = await this.deps.repo.getGame(this.id, game);
+    if (existing) return existing.setup;
+    await this.deps.repo.startGame(this.id, newGameSetup(this.match, game, this.rng));
+    const stored = await this.deps.repo.getGame(this.id, game);
+    if (!stored) throw new Error(`game ${game} could not be created`);
+    return stored.setup;
+  }
+
   /** (Re)builds state and cache from the database: used at boot and after any inconsistency. */
   private async load(): Promise<void> {
     const { repo, config } = this.deps;
-    const currentGame = await repo.upsertMatch(this.match);
-    let game = await repo.getGame(this.id, currentGame);
-    if (!game) {
-      const setup = newGameSetup(this.match, currentGame, this.rng);
-      await repo.startGame(this.id, setup);
-      game = { setup, result: null, completedAt: null };
-    }
-    const balls = await repo.gameBalls(this.id, currentGame);
-    this.state = replayGame(this.match, game.setup, balls);
+    let currentGame = await repo.upsertMatch(this.match);
+    const setup = await this.ensureGame(currentGame);
     this.lastSeq = await repo.maxSeq(this.id);
+    let balls = await repo.gameBalls(this.id, currentGame);
+    try {
+      this.state = replayGame(this.match, setup, balls);
+    } catch (err) {
+      // A log that cannot be replayed must not crash-loop the server: abandon that game and start fresh.
+      log.error('could not replay the current game; starting a new one', { game: currentGame, ...errorFields(err) });
+      await repo.completeGame(this.id, currentGame, { winner: null, text: 'Game abandoned' });
+      currentGame += 1;
+      const fresh = await this.ensureGame(currentGame);
+      await repo.startGame(this.id, fresh); // point current_game at it
+      this.state = createMatchState(this.match, fresh, this.lastSeq);
+      balls = [];
+    }
     this.state.lastSeq = this.lastSeq;
 
     this.cache = balls;
@@ -128,8 +147,12 @@ export class MatchService {
   private resync(reason: string): Promise<void> {
     this.resyncing ??= (async () => {
       log.warn('resyncing match from database', { match: this.id, reason });
+      const deliveredUpTo = this.cachedSeq;
       try {
         await this.serial(() => this.load());
+        // Fans on this instance may have missed balls while it was out of sync. Send them now, in order;
+        // the hub skips any ball a socket already has, so nobody gets a duplicate.
+        for (const ball of this.cache) if (ball.seq > deliveredUpTo) this.deps.fanOut.broadcastBall(ball);
       } catch (err) {
         log.error('resync failed', errorFields(err));
       } finally {
@@ -233,7 +256,14 @@ export class MatchService {
     }
     this.state = draft;
     this.lastSeq = seq;
-    await this.deps.bus.publish({ kind: 'ball', ball }); // fans have the ball from here on
+    try {
+      await this.deps.bus.publish({ kind: 'ball', ball }); // fans have the ball from here on
+    } catch (err) {
+      // The ball is stored, so it is not lost: deliver it to this instance's fans now; other
+      // instances see a sequence gap on the next ball, reload from Postgres and send it then.
+      log.error('bus publish failed; delivering locally', errorFields(err));
+      this.onBall(ball);
+    }
 
     // Prediction accounting stays in order (score the over, then void what can no longer happen,
     // then roll the game) but runs after the broadcast, so it never delays the ball itself.
@@ -303,8 +333,8 @@ export class MatchService {
     const result = previous.result ?? { winner: null, text: 'Game restarted by the match admin' };
     await repo.completeGame(this.id, previous.game, result);
     await repo.voidPending(this.id, previous.game);
-    const setup: GameSetup = newGameSetup(this.match, previous.game + 1, this.rng);
-    await repo.startGame(this.id, setup);
+    const setup = await this.ensureGame(previous.game + 1);
+    await repo.startGame(this.id, setup); // idempotent; makes sure current_game points at it
     this.state = createMatchState(this.match, setup, this.lastSeq);
     await this.deps.bus.publish({ kind: 'game', matchId: this.id, setup, previousResult: result });
     // Keep storage bounded for a demo that runs for weeks.
