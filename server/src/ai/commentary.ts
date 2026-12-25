@@ -100,15 +100,16 @@ export function ballFacts(b: Ball) {
 export function validateCommentary(text: string, b: Ball): { ok: true; text: string } | { ok: false; reason: string } {
   const line = cleanLine(text, 180);
   if (line.length < 8) return { ok: false, reason: 'too short' };
-  const facts = ballFacts(b);
-  const bad = ungroundedNumbers(line, numbersIn(facts));
-  if (bad.length) return { ok: false, reason: `ungrounded numbers ${bad.join(',')}` };
+  // Events first: the line must describe what actually happened on this ball.
   if (b.isWicket !== mentionsWicket(line)) return { ok: false, reason: b.isWicket ? 'wicket not mentioned' : 'invented wicket' };
   const boundaryFour = b.batterRuns === 4 || ((b.extraType === 'bye' || b.extraType === 'legbye') && b.extras === 4) || (b.extraType === 'wide' && b.extras >= 5);
   if (mentionsSix(line) && b.batterRuns !== 6) return { ok: false, reason: 'invented six' };
   if (mentionsFour(line) && !boundaryFour) return { ok: false, reason: 'invented boundary' };
   if (b.extraType === 'wide' && !/wide/i.test(line)) return { ok: false, reason: 'wide not mentioned' };
   if (b.extraType === 'noball' && !/no[- ]?ball|free hit|overstep/i.test(line)) return { ok: false, reason: 'no-ball not mentioned' };
+  // Then numbers: every number must come from this ball's facts.
+  const bad = ungroundedNumbers(line, numbersIn(ballFacts(b)));
+  if (bad.length) return { ok: false, reason: `ungrounded numbers ${bad.join(',')}` };
   const names = [b.batter, b.bowler, b.nonStriker, b.wicket?.fielder ?? ''].filter(Boolean);
   if (!names.some((n) => line.includes(surname(n)) || line.includes(n.split(' ')[0]!))) return { ok: false, reason: 'no player named' };
   return { ok: true, text: line };
@@ -140,7 +141,7 @@ export class CommentaryService {
   constructor(
     private readonly llm: LlmClient,
     private readonly onUpdate: (u: CommentaryUpdate) => void,
-    private readonly opts: { minIntervalMs: number; maxBatch?: number; maxAgeMs?: number },
+    private readonly opts: { minIntervalMs: number; maxBatch?: number; maxAgeMs?: number; gatherMs?: number },
   ) {}
 
   enqueue(ball: Ball): void {
@@ -162,8 +163,9 @@ export class CommentaryService {
     this.running = true;
     try {
       while (this.queue.length > 0) {
-        const wait = this.lastCallAt + this.opts.minIntervalMs - Date.now();
-        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        // Wait for the rate interval, and always a short moment so balls that arrive together share one call.
+        const wait = Math.max(this.lastCallAt + this.opts.minIntervalMs - Date.now(), this.opts.gatherMs ?? 250);
+        await new Promise((r) => setTimeout(r, wait));
         // Stale balls are not worth a request; their template line stays.
         const maxAge = this.opts.maxAgeMs ?? 60_000;
         const fresh = this.queue.filter((b) => Date.now() - b.ts < maxAge);

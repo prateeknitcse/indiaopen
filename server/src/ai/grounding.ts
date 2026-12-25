@@ -54,8 +54,11 @@ export function ungroundedNumbers(text: string, allowed: Set<string>): string[] 
 
 /** A dismissal claimed in text, used to check that commentary matches what happened. */
 export function mentionsWicket(text: string): boolean {
-  return /\b(wicket|dismiss\w*|bowled him|clean bowled|castled|timber|caught|lbw|stumped|run[- ]out|departs|walks back|gone)\b|\bout\b(?! of)/i.test(
-    text,
+  // Fielding positions and the keeper contain the word "wicket" but say nothing about a dismissal.
+  const t = text.replace(/\b(deep\s+)?mid[- ]?wicket\b/gi, ' ').replace(/\bwicket[- ]?keep(er|ing)?\b/gi, ' ');
+  return (
+    /\b(wicket|dismiss\w*|bowled him|clean bowled|castled|timber|caught|lbw|stumped|run[- ]out|departs|walks back)\b/i.test(t) ||
+    /\bout!|\b(is|he's|she's|that's|and he's)\s+out\b|\bout\s*[.,]?\s*$/i.test(t)
   );
 }
 

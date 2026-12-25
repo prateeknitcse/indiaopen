@@ -180,11 +180,11 @@ export function ruleAnswer(config: MatchConfig, f: MatchFacts, question: string)
     }
     return `The last wicket was ${cur.lastWicket.player} at ${cur.lastWicket.score} in ${cur.lastWicket.overs} overs.`;
   }
-  if (/\b(who is|who's|whos)?\s*(batting|at the crease|on strike|batters?|batsmen|batsman)\b/.test(q) && !/\bbowl/.test(q)) {
+  if (/\bwho('s| is|s)? (is )?(batting|at the crease|on strike|in the middle)\b|\bat the crease\b|\bon strike\b|\bcurrent(ly)? (batting|batters?|batsmen)\b|\bwhich team is batting\b/.test(q)) {
     if (!cur?.striker) return null;
     return `${cur.striker.name} (${cur.striker.runs} off ${cur.striker.balls}) and ${cur.nonStriker?.name} (${cur.nonStriker?.runs} off ${cur.nonStriker?.balls}) are at the crease for ${cur.battingTeam}.`;
   }
-  if (/\b(who is|who's|whos)?\s*(bowling|bowler)\b/.test(q)) {
+  if (/\bwho('s| is|s)? (is )?(bowling|the bowler)\b|\bcurrent bowler\b|\bwho has the ball\b/.test(q)) {
     if (!cur?.bowler) return null;
     return `${cur.bowler.name} is bowling for ${cur.bowlingTeam}: ${cur.bowler.wickets}/${cur.bowler.runs} from ${cur.bowler.overs} overs.`;
   }
