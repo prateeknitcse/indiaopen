@@ -86,12 +86,12 @@ Over numbers are 0-based, like the scorecard notation: ball `15.2` has `over: 15
 ## Testing
 
 ```bash
-npm test                 # 74 unit + contract tests (Vitest), no external services needed
+npm test                 # 76 unit + contract tests (Vitest), no external services needed
 npm run typecheck
 ```
 
 - **Unit tests**: the scoring reducer is checked over 150 simulated games (runs, extras, legal-ball overs, bowler quotas, replay rebuilds the same state); AI guardrails, moderation, the LLM client (failover on 429, recovery from a retired model) and the rate limiter use a fake provider.
-- **Contract tests** boot the real server on a random port with an in-memory Postgres and exercise the API above over HTTP and WebSocket: auth and roles, `balls?since`, ordered replay on reconnect, 50 clients receiving every ball within one second, prediction locking, duplicates and 10/3/0 scoring, the chat rate limit and moderation, Ask refusals and admin-only simulate.
+- **Contract tests** boot the real server on a random port with an in-memory Postgres and exercise the API above over HTTP and WebSocket: auth and roles, `balls?since`, ordered replay on reconnect, 50 clients receiving every ball within one second, prediction locking, duplicates and 10/3/0 scoring, the chat rate limit and moderation, Ask refusals, admin-only simulate, and a restart on the same database (users, balls and predictions survive, the sequence continues without a gap).
 - **Live checks** against any URL, local or deployed:
 
 ```bash

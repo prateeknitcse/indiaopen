@@ -71,7 +71,9 @@ Producing a ball (leader only, strictly one at a time):
 
 The demo loops forever. Each loop is a new **game** under the same match id, and `seq` keeps increasing across games, so "increasing integer seq" holds for a client connected for days. After a game ends, its balls stay replayable for a two-minute grace period (so a fan who dropped during the last over still catches up), and then `GET /balls?since=0` serves the current game only. Old games are pruned so storage stays bounded for a demo that runs until 31 January.
 
-On restart the service loads the current game's balls and replays them through the reducer, which rebuilds the exact state (a unit test does this for 150 simulated games and compares the result field by field).
+On restart the service loads the current game's balls and replays them through the reducer, which rebuilds the exact state (a unit test does this for 150 simulated games and compares the result field by field, and a contract test restarts the server on the same database and checks that the sequence continues without a gap). A game whose log cannot be replayed is marked abandoned and a new one starts, so bad data cannot crash-loop the demo.
+
+If publishing to the bus fails after a ball is stored, the ball is still delivered to the local fans, and other instances see a sequence gap on the next ball, reload from Postgres and send the missing balls to their fans in order.
 
 ## Realtime
 
@@ -171,7 +173,7 @@ Numbers for one demo match: a ball every 2.5 s, about 1 KB per ball message.
 5. **The LLM for Ask.** Commentary costs the same for 10 or 100,000 fans (one call per batch of balls), but Ask grows with fans. Already in place: deterministic answers for common questions and per-user rate limits. Next: cache answers by normalised question and `seq`, queue with load shedding, and a paid tier.
 6. **Page loads and the snapshot endpoint.** The snapshot is already memoised per ball. Put it behind a CDN with a 1-second TTL and `stale-while-revalidate`, and the origin sees about one request per second per edge location however many fans arrive.
 
-What does not break early: the ball write rate (0.4 inserts/s), Redis pub/sub at this message rate, and replay reads (memory).
+What does not break early: the ball write rate (0.4 inserts/s), Redis pub/sub at this message rate, and replay reads (memory). One availability caveat: in multi-instance mode Redis holds the simulator lease, and an instance that cannot reach Redis stops producing rather than risk two writers, so a Redis outage pauses the demo until it returns (a managed, replicated Redis fixes that).
 
 On the free deployment (0.1 CPU, 512 MB) the ceiling is far lower, a few thousand sockets, and CPU goes first.
 
