@@ -1,14 +1,6 @@
-// SQLite-backed Durable Object for one live match room (default: "demo").
-// Handles:
-//  - Persistent event-sourced ball log in DO SQLite
-//  - Alarm-driven T20 simulator (every BALL_INTERVAL_MS, auto-restarting when a game finishes)
-//  - WebSocket Hibernation API with ordered `since=<seq>` replay
-//  - Auth (users in SQLite, PBKDF2 passwords, HS256 JWT)
-//  - Predictions (locked at over start, unique per user/over, 10/3/0 scoring, live leaderboard)
-//  - Chat (5/10s rate limit + instant + AI moderation)
-//  - Ask the match (deterministic + grounded AI + refusals)
-//  - Innings summaries (3 highlights)
-//  - Admin simulate controls
+// SQLite-backed Durable Object for one live match room ("demo").
+// Exact HTTP + WebSocket contract parity with server/src/routes/*.ts, server/src/live/hub.ts,
+// and server/src/db/repo.ts.
 import { DurableObject } from 'cloudflare:workers';
 import { AskService } from '../../server/src/ai/ask.ts';
 import { templateCommentary } from '../../server/src/ai/commentary.ts';
@@ -21,6 +13,7 @@ import {
   currentInnings,
   inningsView,
   nextOpenOver,
+  pointsFor,
   predictionWindow,
   replayGame,
 } from '../../server/src/cricket/scoring.ts';
@@ -59,19 +52,28 @@ interface PublicUser {
 }
 
 interface PredictionRow {
-  id: string;
+  id: number;
   match_id: string;
   game: number;
   innings: number;
-  over_num: number;
+  over_no: number;
   user_id: string;
   bucket: Bucket;
-  actual_runs: number | null;
-  actual_bucket: string | null;
+  status: 'pending' | 'scored' | 'void';
   points: number | null;
-  outcome: string;
+  actual_runs: number | null;
   created_at: string;
   scored_at: string | null;
+}
+
+interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  name: string;
+  points: number;
+  predictions: number;
+  scored: number;
+  exact: number;
 }
 
 const BUCKETS: readonly Bucket[] = ['0-5', '6-10', '11+'];
@@ -79,6 +81,7 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'Retry-After',
 };
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -103,28 +106,26 @@ function publicUser(u: UserRow): PublicUser {
 
 function mapPrediction(p: PredictionRow) {
   return {
-    id: p.id,
+    id: Number(p.id),
     matchId: p.match_id,
     game: Number(p.game),
     innings: Number(p.innings),
-    over: Number(p.over_num),
-    userId: p.user_id,
+    over: Number(p.over_no),
     bucket: p.bucket,
-    actualRuns: p.actual_runs === null ? null : Number(p.actual_runs),
-    actualBucket: p.actual_bucket,
+    status: p.status,
     points: p.points === null ? null : Number(p.points),
-    outcome: p.outcome,
+    actualRuns: p.actual_runs === null ? null : Number(p.actual_runs),
     createdAt: p.created_at,
-    scoredAt: p.scored_at,
   };
 }
 
-function bucketPoints(predicted: Bucket, actual: Bucket): { points: number; outcome: 'exact' | 'adjacent' | 'miss' } {
-  const pi = BUCKETS.indexOf(predicted);
-  const ai = BUCKETS.indexOf(actual);
-  if (pi === ai) return { points: 10, outcome: 'exact' };
-  if (Math.abs(pi - ai) === 1) return { points: 3, outcome: 'adjacent' };
-  return { points: 0, outcome: 'miss' };
+function parseStrictInt(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isInteger(n) ? n : null;
+  }
+  return null;
 }
 
 export class MatchRoom extends DurableObject<Env> {
@@ -143,6 +144,8 @@ export class MatchRoom extends DurableObject<Env> {
   private pausedUntil = 0;
   private jwtSecret = '';
   private ready = false;
+  private ballsDelivered = 0;
+  private dummyHashPromise: Promise<string> | null = null;
   // Simple per-isolate rate limiter buckets: key -> timestamps[]
   private rateBuckets = new Map<string, number[]>();
 
@@ -177,6 +180,17 @@ export class MatchRoom extends DurableObject<Env> {
     return this.ctx.storage.sql;
   }
 
+  private tableHasColumn(table: string, col: string): boolean {
+    const rows = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray();
+    return rows.some((r) => r.name === col);
+  }
+
+  private tableColumnType(table: string, col: string): string | null {
+    const rows = this.sql.exec<{ name: string; type: string }>(`PRAGMA table_info(${table})`).toArray();
+    const match = rows.find((r) => r.name === col);
+    return match ? match.type.toUpperCase() : null;
+  }
+
   private initSchema(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS settings (
@@ -204,31 +218,6 @@ export class MatchRoom extends DurableObject<Env> {
         ts INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_balls_game_seq ON balls (game, seq);
-      CREATE TABLE IF NOT EXISTS predictions (
-        id TEXT PRIMARY KEY,
-        match_id TEXT NOT NULL,
-        game INTEGER NOT NULL,
-        innings INTEGER NOT NULL,
-        over_num INTEGER NOT NULL,
-        user_id TEXT NOT NULL,
-        bucket TEXT NOT NULL,
-        actual_runs INTEGER,
-        actual_bucket TEXT,
-        points INTEGER,
-        outcome TEXT NOT NULL DEFAULT 'pending',
-        created_at TEXT NOT NULL,
-        scored_at TEXT,
-        UNIQUE(match_id, game, innings, over_num, user_id)
-      );
-      CREATE TABLE IF NOT EXISTS chat_messages (
-        id TEXT PRIMARY KEY,
-        match_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        user_name TEXT NOT NULL,
-        text TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'visible',
-        created_at TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS summaries (
         game INTEGER NOT NULL,
         innings INTEGER NOT NULL,
@@ -237,6 +226,86 @@ export class MatchRoom extends DurableObject<Env> {
         PRIMARY KEY (game, innings)
       );
     `);
+
+    // Migrate v1 predictions table (TEXT id / over_num / outcome) -> v2 (INTEGER id / over_no / status) matching server/ contract.
+    if (this.tableHasColumn('predictions', 'outcome') || this.tableHasColumn('predictions', 'over_num')) {
+      this.sql.exec(`
+        CREATE TABLE predictions_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id TEXT NOT NULL,
+          game INTEGER NOT NULL,
+          innings INTEGER NOT NULL,
+          over_no INTEGER NOT NULL,
+          user_id TEXT NOT NULL,
+          bucket TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          points INTEGER,
+          actual_runs INTEGER,
+          created_at TEXT NOT NULL,
+          scored_at TEXT,
+          UNIQUE(match_id, game, innings, over_no, user_id)
+        );
+        INSERT INTO predictions_v2 (match_id, game, innings, over_no, user_id, bucket, status, points, actual_runs, created_at, scored_at)
+        SELECT match_id, game, innings, over_num, user_id, bucket,
+               CASE WHEN outcome = 'void' THEN 'void' WHEN outcome = 'pending' THEN 'pending' ELSE 'scored' END,
+               points, actual_runs, created_at, scored_at
+        FROM predictions;
+        DROP TABLE predictions;
+        ALTER TABLE predictions_v2 RENAME TO predictions;
+      `);
+    } else {
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS predictions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id TEXT NOT NULL,
+          game INTEGER NOT NULL,
+          innings INTEGER NOT NULL,
+          over_no INTEGER NOT NULL,
+          user_id TEXT NOT NULL,
+          bucket TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          points INTEGER,
+          actual_runs INTEGER,
+          created_at TEXT NOT NULL,
+          scored_at TEXT,
+          UNIQUE(match_id, game, innings, over_no, user_id)
+        );
+      `);
+    }
+
+    // Migrate v1 chat_messages table (TEXT UUID id) -> v2 (INTEGER AUTOINCREMENT id) matching server/ and web/ contract.
+    const chatIdType = this.tableColumnType('chat_messages', 'id');
+    if (chatIdType !== null && chatIdType !== 'INTEGER') {
+      this.sql.exec(`
+        CREATE TABLE chat_messages_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          user_name TEXT NOT NULL,
+          text TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'visible',
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO chat_messages_v2 (match_id, user_id, user_name, text, status, created_at)
+        SELECT match_id, user_id, user_name, text, status, created_at
+        FROM chat_messages
+        ORDER BY created_at ASC;
+        DROP TABLE chat_messages;
+        ALTER TABLE chat_messages_v2 RENAME TO chat_messages;
+      `);
+    } else {
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS chat_messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          match_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          user_name TEXT NOT NULL,
+          text TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'visible',
+          created_at TEXT NOT NULL
+        );
+      `);
+    }
   }
 
   private getSetting(key: string): string | null {
@@ -256,16 +325,19 @@ export class MatchRoom extends DurableObject<Env> {
     return val;
   }
 
+  private dummyHash(): Promise<string> {
+    this.dummyHashPromise ??= hashPassword('not-a-real-password-placeholder');
+    return this.dummyHashPromise;
+  }
+
   private async ensureAdmin(email: string, password: string, name: string): Promise<void> {
+    const hash = await hashPassword(password);
     const existing = this.sql.exec<UserRow>('SELECT * FROM users WHERE email = ?', email).toArray()[0];
     if (existing) {
-      if (existing.role !== 'admin') {
-        this.sql.exec("UPDATE users SET role = 'admin' WHERE id = ?", existing.id);
-      }
+      this.sql.exec("UPDATE users SET role = 'admin', password_hash = ? WHERE id = ?", hash, existing.id);
       return;
     }
     const id = `admin-${crypto.randomUUID().slice(0, 8)}`;
-    const hash = await hashPassword(password);
     this.sql.exec(
       'INSERT INTO users (id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       id,
@@ -357,11 +429,12 @@ export class MatchRoom extends DurableObject<Env> {
     return this.ctx.getWebSockets().length;
   }
 
-  private broadcast(payload: unknown): void {
+  private broadcast(payload: unknown, isBall = false): void {
     const raw = JSON.stringify(payload);
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(raw);
+        if (isBall) this.ballsDelivered += 1;
       } catch {
         try {
           ws.close(1011, 'send failed');
@@ -373,18 +446,13 @@ export class MatchRoom extends DurableObject<Env> {
   }
 
   private broadcastPresence(): void {
-    this.broadcast({ type: 'presence', viewers: this.viewers() });
+    this.broadcast({ type: 'presence', watching: this.viewers() });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== 'string') return;
-    try {
-      const parsed = JSON.parse(message) as { type?: string };
-      if (parsed.type === 'ping') {
-        ws.send('{"type":"pong"}');
-      }
-    } catch {
-      /* ignore malformed frames */
+    if (message.includes('"ping"')) {
+      ws.send('{"type":"pong"}');
     }
   }
 
@@ -451,7 +519,7 @@ export class MatchRoom extends DurableObject<Env> {
     this.sql.exec('INSERT INTO balls (seq, game, payload_json, ts) VALUES (?, ?, ?, ?)', seq, ball.game, JSON.stringify(ball), ball.ts);
     this.state = draft;
     this.lastSeq = seq;
-    this.broadcast(ball);
+    this.broadcast(ball, true);
 
     if (d.result.overEnded) this.scoreOver(d.result.overEnded);
     if (d.result.inningsEnded) {
@@ -468,7 +536,7 @@ export class MatchRoom extends DurableObject<Env> {
   private scoreOver(o: OverResult): void {
     const pending = this.sql
       .exec<PredictionRow>(
-        "SELECT * FROM predictions WHERE match_id = ? AND game = ? AND innings = ? AND over_num = ? AND outcome = 'pending'",
+        "SELECT * FROM predictions WHERE match_id = ? AND game = ? AND innings = ? AND over_no = ? AND status = 'pending'",
         this.match.id,
         o.game,
         o.innings,
@@ -477,13 +545,11 @@ export class MatchRoom extends DurableObject<Env> {
       .toArray();
     const now = new Date().toISOString();
     for (const p of pending) {
-      const { points, outcome } = bucketPoints(p.bucket, o.bucket);
+      const points = pointsFor(p.bucket, o.bucket);
       this.sql.exec(
-        'UPDATE predictions SET actual_runs = ?, actual_bucket = ?, points = ?, outcome = ?, scored_at = ? WHERE id = ?',
-        o.runs,
-        o.bucket,
+        "UPDATE predictions SET status = 'scored', points = ?, actual_runs = ?, scored_at = ? WHERE id = ?",
         points,
-        outcome,
+        o.runs,
         now,
         p.id,
       );
@@ -504,18 +570,19 @@ export class MatchRoom extends DurableObject<Env> {
   }
 
   private voidPending(game: number, innings?: number): void {
+    const now = new Date().toISOString();
     if (innings !== undefined) {
       this.sql.exec(
-        "UPDATE predictions SET outcome = 'void', points = 0, scored_at = ? WHERE match_id = ? AND game = ? AND innings = ? AND outcome = 'pending'",
-        new Date().toISOString(),
+        "UPDATE predictions SET status = 'void', points = 0, scored_at = ? WHERE match_id = ? AND game = ? AND innings = ? AND status = 'pending'",
+        now,
         this.match.id,
         game,
         innings,
       );
     } else {
       this.sql.exec(
-        "UPDATE predictions SET outcome = 'void', points = 0, scored_at = ? WHERE match_id = ? AND game = ? AND outcome = 'pending'",
-        new Date().toISOString(),
+        "UPDATE predictions SET status = 'void', points = 0, scored_at = ? WHERE match_id = ? AND game <= ? AND status = 'pending'",
+        now,
         this.match.id,
         game,
       );
@@ -528,13 +595,14 @@ export class MatchRoom extends DurableObject<Env> {
       const summary = watched
         ? await this.summaries.summarize(this.match, state, innings)
         : templateSummary(summaryFacts(this.match, state, innings));
-      const payload = { game, innings, ...summary };
+      const createdAt = new Date().toISOString();
+      const payload = { matchId: this.match.id, game, innings, ...summary, createdAt };
       this.sql.exec(
         'INSERT OR REPLACE INTO summaries (game, innings, payload_json, created_at) VALUES (?, ?, ?, ?)',
         game,
         innings,
         JSON.stringify(payload),
-        new Date().toISOString(),
+        createdAt,
       );
       this.broadcast({ type: 'summary', ...payload });
     } catch {
@@ -558,14 +626,14 @@ export class MatchRoom extends DurableObject<Env> {
     this.state = createMatchState(this.match, setup, this.lastSeq);
     this.broadcast({ type: 'game', game: nextGame, toss: setup.toss, battingFirst: setup.battingFirst, previousResult: result });
 
-    // Prune old games (keep latest 3) and chat (keep latest 500) to keep SQLite small.
+    // Keep storage bounded (latest 3 games and 1000 chat messages).
     const minGame = nextGame - 2;
     if (minGame > 1) {
       this.sql.exec('DELETE FROM balls WHERE game < ?', minGame);
       this.sql.exec('DELETE FROM games WHERE game < ?', minGame);
       this.sql.exec('DELETE FROM summaries WHERE game < ?', minGame);
     }
-    this.sql.exec('DELETE FROM chat_messages WHERE id NOT IN (SELECT id FROM chat_messages ORDER BY created_at DESC LIMIT 500)');
+    this.sql.exec('DELETE FROM chat_messages WHERE id NOT IN (SELECT id FROM chat_messages ORDER BY id DESC LIMIT 1000)');
   }
 
   // ---------------------------------------------------------------- read helpers
@@ -627,44 +695,55 @@ export class MatchRoom extends DurableObject<Env> {
     };
   }
 
-  private getLeaderboard(limit = 100) {
+  private getLeaderboard(limit = 100): LeaderboardEntry[] {
     const rows = this.sql
       .exec<{
         user_id: string;
         name: string;
         points: number;
         predictions: number;
+        scored: number;
         exact: number;
-        adjacent: number;
+        first_at: string;
       }>(
         `SELECT p.user_id, u.name,
-                COALESCE(SUM(CASE WHEN p.outcome != 'void' THEN p.points ELSE 0 END), 0) AS points,
-                COUNT(CASE WHEN p.outcome IN ('exact','adjacent','miss') THEN 1 END) AS predictions,
-                COUNT(CASE WHEN p.outcome = 'exact' THEN 1 END) AS exact,
-                COUNT(CASE WHEN p.outcome = 'adjacent' THEN 1 END) AS adjacent
+                COALESCE(SUM(p.points), 0) AS points,
+                COUNT(*) AS predictions,
+                COUNT(CASE WHEN p.status = 'scored' THEN 1 END) AS scored,
+                COUNT(CASE WHEN p.points = 10 THEN 1 END) AS exact,
+                MIN(p.created_at) AS first_at
          FROM predictions p
          JOIN users u ON u.id = p.user_id
          WHERE p.match_id = ?
          GROUP BY p.user_id, u.name
-         ORDER BY points DESC, exact DESC, predictions DESC, u.name ASC
+         ORDER BY points DESC, exact DESC, first_at ASC
          LIMIT ?`,
         this.match.id,
         limit,
       )
       .toArray();
-    return rows.map((r, i) => ({
-      rank: i + 1,
-      userId: r.user_id,
-      name: r.name,
-      points: Number(r.points),
-      predictions: Number(r.predictions),
-      exact: Number(r.exact),
-      adjacent: Number(r.adjacent),
-    }));
+    let rank = 0;
+    let prevPts: number | null = null;
+    return rows.map((r, i) => {
+      const pts = Number(r.points);
+      if (prevPts === null || pts < prevPts) {
+        rank = i + 1;
+        prevPts = pts;
+      }
+      return {
+        rank,
+        userId: r.user_id,
+        name: r.name,
+        points: pts,
+        predictions: Number(r.predictions),
+        scored: Number(r.scored),
+        exact: Number(r.exact),
+      };
+    });
   }
 
-  private getStanding(userId: string) {
-    const all = this.getLeaderboard(1000);
+  private getStanding(userId: string): LeaderboardEntry | null {
+    const all = this.getLeaderboard(10000);
     return all.find((r) => r.userId === userId) ?? null;
   }
 
@@ -710,21 +789,57 @@ export class MatchRoom extends DurableObject<Env> {
     const url = new URL(req.url);
     const path = url.pathname;
 
-    // WebSocket upgrade
+    // WebSocket upgrade: /ws?matchId=demo&since=<seq>
     if (path === '/ws' && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      const matchId = url.searchParams.get('matchId') ?? '';
+      if (matchId !== this.match.id) {
+        server.accept();
+        this.ctx.waitUntil(
+          new Promise<void>((resolve) => {
+            setTimeout(() => {
+              try {
+                server.close(4404, 'Unknown matchId');
+              } catch {
+                /* ignore */
+              }
+              resolve();
+            }, 0);
+          }),
+        );
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      const sinceRaw = url.searchParams.get('since');
+      let parsedSince: number | null = null;
+      if (sinceRaw !== null && sinceRaw !== '') {
+        const since = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : -1;
+        if (!Number.isInteger(since) || since < 0) {
+          server.accept();
+          this.ctx.waitUntil(
+            new Promise<void>((resolve) => {
+              setTimeout(() => {
+                try {
+                  server.close(4400, 'since must be a non-negative integer');
+                } catch {
+                  /* ignore */
+                }
+                resolve();
+              }, 0);
+            }),
+          );
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        parsedSince = since;
+      }
       this.ctx.acceptWebSocket(server);
-      const sinceParam = url.searchParams.get('since');
-      if (sinceParam !== null && sinceParam !== '') {
-        const since = Number(sinceParam);
-        if (Number.isInteger(since) && since >= 0) {
-          if (since > this.lastSeq) {
-            server.send(JSON.stringify({ type: 'reset', reason: 'ahead', lastSeq: this.lastSeq }));
-          } else {
-            for (const b of this.ballsSince(since)) {
-              server.send(JSON.stringify(b));
-            }
+      if (parsedSince !== null) {
+        if (parsedSince > this.lastSeq) {
+          server.send(JSON.stringify({ type: 'reset', latestSeq: this.lastSeq, game: this.state.game }));
+        } else {
+          for (const b of this.ballsSince(parsedSince)) {
+            server.send(JSON.stringify(b));
+            this.ballsDelivered += 1;
           }
         }
       }
@@ -737,13 +852,14 @@ export class MatchRoom extends DurableObject<Env> {
     }
 
     if (path === '/api/status' && req.method === 'GET') {
+      const viewers = this.viewers();
       return json({
         status: 'ok',
         instance: 'cloudflare-durable-object',
         uptimeSeconds: Math.round((Date.now() - this.startedAt) / 1000),
         storage: 'durable-object-sqlite',
         bus: 'durable-object-single-writer',
-        realtime: { viewers: this.viewers() },
+        realtime: { connections: viewers, rooms: { [this.match.id]: viewers }, ballsDelivered: this.ballsDelivered },
         simulator: { [this.match.id]: this.simulatorStatus() },
         ai: this.llm.stats(),
         push: null,
@@ -754,14 +870,14 @@ export class MatchRoom extends DurableObject<Env> {
     // ---- Auth ----
     if (path === '/api/auth/signup' && req.method === 'POST') {
       const slot = this.reserveRate(`signup:${this.clientIp(req)}`, 200, 10 * 60_000);
-      if (!slot.ok) return apiError(429, 'RATE_LIMITED', 'Too many sign-ups, try again later', {}, { 'Retry-After': String(slot.retryAfterSec) });
+      if (!slot.ok) return apiError(429, 'RATE_LIMITED', 'Too many sign-ups from this network, try again later', {}, { 'Retry-After': String(slot.retryAfterSec) });
       const body = await this.readJson(req);
-      const email = String(body?.email ?? '').trim().toLowerCase();
-      const password = String(body?.password ?? '');
-      const name = String(body?.name ?? '').replace(/\p{Cc}/gu, '').trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return apiError(400, 'VALIDATION_ERROR', 'Enter a valid email address');
+      const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body?.password === 'string' ? body.password : '';
+      const name = typeof body?.name === 'string' ? body.name.trim() : '';
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return apiError(400, 'VALIDATION_ERROR', 'Enter a valid email address');
       if (password.length < 8 || password.length > 128) return apiError(400, 'VALIDATION_ERROR', 'Password must be at least 8 characters');
-      if (!name || name.length > 40 || /[<>]/.test(name)) return apiError(400, 'VALIDATION_ERROR', 'Name must be 1-40 characters');
+      if (!name || name.length > 40 || !/^[^\p{Cc}<>]+$/u.test(name)) return apiError(400, 'VALIDATION_ERROR', 'Name contains characters that are not allowed');
       const existing = this.sql.exec<{ id: string }>('SELECT id FROM users WHERE email = ?', email).toArray()[0];
       if (existing) return apiError(409, 'EMAIL_TAKEN', 'An account with that email already exists');
       const id = crypto.randomUUID();
@@ -772,7 +888,7 @@ export class MatchRoom extends DurableObject<Env> {
         email,
         name,
         hash,
-        'fan',
+        'fan', // roles are never taken from the request
         new Date().toISOString(),
       );
       const user: PublicUser = { id, email, name, role: 'fan' };
@@ -782,12 +898,15 @@ export class MatchRoom extends DurableObject<Env> {
 
     if (path === '/api/auth/login' && req.method === 'POST') {
       const body = await this.readJson(req);
-      const email = String(body?.email ?? '').trim().toLowerCase();
-      const password = String(body?.password ?? '');
+      const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body?.password === 'string' ? body.password : '';
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 1 || password.length > 128) {
+        return apiError(400, 'VALIDATION_ERROR', 'Enter a valid email address and password');
+      }
       const slot = this.reserveRate(`login:${email}:${this.clientIp(req)}`, 10, 15 * 60_000);
       if (!slot.ok) return apiError(429, 'RATE_LIMITED', 'Too many failed attempts, try again later', {}, { 'Retry-After': String(slot.retryAfterSec) });
       const row = this.sql.exec<UserRow>('SELECT * FROM users WHERE email = ?', email).toArray()[0];
-      const ok = row ? await verifyPassword(password, row.password_hash) : false;
+      const ok = await verifyPassword(password, row?.password_hash ?? (await this.dummyHash()));
       if (!row || !ok) return apiError(401, 'UNAUTHORIZED', 'Invalid email or password');
       slot.release();
       const user = publicUser(row);
@@ -801,9 +920,9 @@ export class MatchRoom extends DurableObject<Env> {
       return json({ user });
     }
 
-    // ---- Push (not configured on Worker) ----
-    if (path === '/api/push/public-key') {
-      return apiError(404, 'NOT_FOUND', 'Push notifications are not configured on this deployment');
+    // ---- Push (not configured on Worker deployment) ----
+    if (path === '/api/push/public-key' || path === '/api/push/subscribe' || path === '/api/push/unsubscribe') {
+      return apiError(404, 'NOT_FOUND', 'Push notifications are not configured');
     }
 
     // ---- Matches ----
@@ -822,8 +941,11 @@ export class MatchRoom extends DurableObject<Env> {
 
     if (path === `${matchPrefix}/balls` && req.method === 'GET') {
       const sinceRaw = url.searchParams.get('since');
-      const since = sinceRaw === null || sinceRaw === '' ? 0 : Number(sinceRaw);
-      if (!Number.isInteger(since) || since < 0) return apiError(400, 'VALIDATION_ERROR', 'since must be a non-negative integer');
+      let since = 0;
+      if (sinceRaw !== null && sinceRaw !== '') {
+        if (!/^\d+$/.test(sinceRaw)) return apiError(400, 'VALIDATION_ERROR', 'since must be a non-negative integer');
+        since = Number(sinceRaw);
+      }
       const limitRaw = url.searchParams.get('limit');
       const limit = limitRaw === null ? undefined : Number(limitRaw);
       return json({ balls: this.ballsSince(since, limit), latestSeq: this.lastSeq, game: this.state.game });
@@ -833,11 +955,11 @@ export class MatchRoom extends DurableObject<Env> {
       const user = await this.authenticate(req);
       if (!user) return apiError(401, 'UNAUTHORIZED', 'Authentication required');
       const body = await this.readJson(req);
-      const innings = Number(body?.innings);
-      const over = Number(body?.over);
-      const bucket = String(body?.bucket ?? '').trim() as Bucket;
-      if (!Number.isInteger(innings) || !Number.isInteger(over) || !BUCKETS.includes(bucket)) {
-        return apiError(400, 'VALIDATION_ERROR', 'innings, over (integers) and bucket ("0-5", "6-10" or "11+") are required');
+      const innings = parseStrictInt(body?.innings);
+      const over = parseStrictInt(body?.over);
+      const bucket = typeof body?.bucket === 'string' ? (body.bucket.trim() as Bucket) : ('' as Bucket);
+      if (innings === null || over === null || !BUCKETS.includes(bucket)) {
+        return apiError(400, 'VALIDATION_ERROR', 'bucket must be "0-5", "6-10" or "11+"');
       }
       const win = predictionWindow(this.match, this.state, innings, over);
       if (win === 'invalid') {
@@ -850,7 +972,7 @@ export class MatchRoom extends DurableObject<Env> {
       }
       const dup = this.sql
         .exec<PredictionRow>(
-          'SELECT * FROM predictions WHERE match_id = ? AND game = ? AND innings = ? AND over_num = ? AND user_id = ?',
+          'SELECT * FROM predictions WHERE match_id = ? AND game = ? AND innings = ? AND over_no = ? AND user_id = ?',
           this.match.id,
           this.state.game,
           innings,
@@ -859,22 +981,22 @@ export class MatchRoom extends DurableObject<Env> {
         )
         .toArray()[0];
       if (dup) return apiError(409, 'ALREADY_PREDICTED', 'You have already predicted this over', { prediction: mapPrediction(dup) });
-      const id = crypto.randomUUID();
       const now = new Date().toISOString();
-      this.sql.exec(
-        'INSERT INTO predictions (id, match_id, game, innings, over_num, user_id, bucket, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        id,
-        this.match.id,
-        this.state.game,
-        innings,
-        over,
-        user.id,
-        bucket,
-        'pending',
-        now,
-      );
-      const created = this.sql.exec<PredictionRow>('SELECT * FROM predictions WHERE id = ?', id).toArray()[0]!;
-      return json({ prediction: mapPrediction(created) }, 201);
+      const inserted = this.sql
+        .exec<PredictionRow>(
+          `INSERT INTO predictions (match_id, game, innings, over_no, user_id, bucket, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+           RETURNING *`,
+          this.match.id,
+          this.state.game,
+          innings,
+          over,
+          user.id,
+          bucket,
+          now,
+        )
+        .toArray()[0]!;
+      return json({ prediction: mapPrediction(inserted) }, 201);
     }
 
     if (path === `${matchPrefix}/predictions` && req.method === 'GET') {
@@ -882,7 +1004,7 @@ export class MatchRoom extends DurableObject<Env> {
       if (!user) return apiError(401, 'UNAUTHORIZED', 'Authentication required');
       const rows = this.sql
         .exec<PredictionRow>(
-          'SELECT * FROM predictions WHERE match_id = ? AND user_id = ? AND game = ? ORDER BY innings DESC, over_num DESC',
+          'SELECT * FROM predictions WHERE match_id = ? AND user_id = ? AND game = ? ORDER BY innings DESC, over_no DESC LIMIT 60',
           this.match.id,
           user.id,
           this.state.game,
@@ -905,8 +1027,8 @@ export class MatchRoom extends DurableObject<Env> {
     if (path === `${matchPrefix}/chat` && req.method === 'GET') {
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 50));
       const rows = this.sql
-        .exec<{ id: string; match_id: string; user_id: string; user_name: string; text: string; created_at: string }>(
-          "SELECT id, match_id, user_id, user_name, text, created_at FROM chat_messages WHERE match_id = ? AND status = 'visible' ORDER BY created_at DESC LIMIT ?",
+        .exec<{ id: number; match_id: string; user_id: string; user_name: string; text: string; created_at: string }>(
+          "SELECT id, match_id, user_id, user_name, text, created_at FROM chat_messages WHERE match_id = ? AND status = 'visible' ORDER BY id DESC LIMIT ?",
           this.match.id,
           limit,
         )
@@ -914,7 +1036,7 @@ export class MatchRoom extends DurableObject<Env> {
         .reverse();
       return json({
         messages: rows.map((r) => ({
-          id: r.id,
+          id: Number(r.id),
           matchId: r.match_id,
           text: r.text,
           createdAt: r.created_at,
@@ -927,7 +1049,7 @@ export class MatchRoom extends DurableObject<Env> {
       const user = await this.authenticate(req);
       if (!user) return apiError(401, 'UNAUTHORIZED', 'Authentication required');
       const body = await this.readJson(req);
-      const text = String(body?.text ?? '').replace(/\p{Cc}/gu, ' ').trim();
+      const text = typeof body?.text === 'string' ? body.text.replace(/\p{Cc}/gu, ' ').trim() : '';
       if (!text) return apiError(400, 'VALIDATION_ERROR', 'Message is empty');
       if (text.length > 280) return apiError(400, 'VALIDATION_ERROR', 'Messages are limited to 280 characters');
 
@@ -956,19 +1078,18 @@ export class MatchRoom extends DurableObject<Env> {
         });
       }
 
-      const id = crypto.randomUUID();
       const createdAt = new Date().toISOString();
-      this.sql.exec(
-        'INSERT INTO chat_messages (id, match_id, user_id, user_name, text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        id,
-        this.match.id,
-        user.id,
-        user.name,
-        text,
-        'visible',
-        createdAt,
-      );
-      const message = { id, matchId: this.match.id, text, createdAt, user: { id: user.id, name: user.name } };
+      const inserted = this.sql
+        .exec<{ id: number }>(
+          "INSERT INTO chat_messages (match_id, user_id, user_name, text, status, created_at) VALUES (?, ?, ?, ?, 'visible', ?) RETURNING id",
+          this.match.id,
+          user.id,
+          user.name,
+          text,
+          createdAt,
+        )
+        .toArray()[0]!;
+      const message = { id: Number(inserted.id), matchId: this.match.id, text, createdAt, user: { id: user.id, name: user.name } };
       this.broadcast({ type: 'chat', message });
       return json({ message, moderation: { layer: verdict.layer } }, 201);
     }
@@ -976,9 +1097,9 @@ export class MatchRoom extends DurableObject<Env> {
     if (path === `${matchPrefix}/ask` && req.method === 'POST') {
       const user = await this.authenticate(req);
       const body = await this.readJson(req);
-      const question = String(body?.question ?? '').trim();
+      const question = typeof body?.question === 'string' ? body.question.trim() : '';
       if (question.length < 2 || question.length > 300) {
-        return apiError(400, 'VALIDATION_ERROR', 'Ask a question between 2 and 300 characters');
+        return apiError(400, 'VALIDATION_ERROR', 'Ask a question');
       }
       const who = user ? `user:${user.id}` : `ip:${this.clientIp(req)}`;
       const slot = this.reserveRate(`ask:${who}`, 30, 60_000);
@@ -990,9 +1111,14 @@ export class MatchRoom extends DurableObject<Env> {
     if (path === `${matchPrefix}/summaries` && req.method === 'GET') {
       const minGame = Math.max(1, this.state.game - 1);
       const rows = this.sql
-        .exec<{ payload_json: string }>('SELECT payload_json FROM summaries WHERE game >= ? ORDER BY game DESC, innings DESC', minGame)
+        .exec<{ payload_json: string; created_at: string }>('SELECT payload_json, created_at FROM summaries WHERE game >= ? ORDER BY game DESC, innings DESC', minGame)
         .toArray();
-      return json({ summaries: rows.map((r) => JSON.parse(r.payload_json)) });
+      return json({
+        summaries: rows.map((r) => {
+          const parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
+          return { matchId: this.match.id, createdAt: r.created_at, ...parsed };
+        }),
+      });
     }
 
     if (path === `${matchPrefix}/simulate` && req.method === 'POST') {
@@ -1000,36 +1126,36 @@ export class MatchRoom extends DurableObject<Env> {
       if (!user) return apiError(401, 'UNAUTHORIZED', 'Authentication required');
       if (user.role !== 'admin') return apiError(403, 'FORBIDDEN', 'Admin role required');
       const body = await this.readJson(req);
-      const action = String(body?.action ?? 'step');
+      const action = typeof body?.action === 'string' ? body.action : 'step';
       if (action === 'status') {
         return json({ ok: true, executed: true, status: this.simulatorStatus() });
       }
       if (action === 'step') {
-        const count = Math.min(60, Math.max(1, Number(body?.balls ?? 1) || 1));
+        const count = Math.min(60, Math.max(1, parseStrictInt(body?.balls) ?? 1));
         const balls: Ball[] = [];
         for (let i = 0; i < count; i++) balls.push(await this.produceBall());
         await this.ctx.storage.setAlarm(Date.now() + this.intervalMs);
         return json({ ok: true, action, executed: true, balls, status: this.simulatorStatus() });
       }
       if (action === 'speed') {
-        const ms = Number(body?.intervalMs);
-        if (!Number.isInteger(ms) || ms < 200 || ms > 3000) return apiError(400, 'VALIDATION_ERROR', 'intervalMs (200-3000) is required');
+        const ms = parseStrictInt(body?.intervalMs);
+        if (ms === null || ms < 200 || ms > 3000) return apiError(400, 'VALIDATION_ERROR', 'intervalMs (200-3000) is required for action "speed"');
         this.intervalMs = ms;
         this.setSetting('interval_ms', String(ms));
         await this.ctx.storage.setAlarm(Date.now() + ms);
         return json({ ok: true, action, executed: true, status: this.simulatorStatus() });
       }
       if (action === 'pause' || action === 'stop') {
-        const seconds = Math.min(60, Math.max(1, Number(body?.seconds ?? 30) || 30));
+        const seconds = Math.min(60, Math.max(1, parseStrictInt(body?.seconds) ?? 30));
         this.pausedUntil = Date.now() + seconds * 1000;
         this.setSetting('paused_until', String(this.pausedUntil));
-        return json({ ok: true, action, executed: true, status: this.simulatorStatus() });
+        return json({ ok: true, action: 'pause', executed: true, status: this.simulatorStatus() });
       }
       if (action === 'resume' || action === 'start') {
         this.pausedUntil = 0;
         this.setSetting('paused_until', '0');
         await this.ctx.storage.setAlarm(Date.now() + 200);
-        return json({ ok: true, action, executed: true, status: this.simulatorStatus() });
+        return json({ ok: true, action: 'resume', executed: true, status: this.simulatorStatus() });
       }
       if (action === 'new-game') {
         if (this.state.status !== 'complete') this.state.result = { winner: null, text: 'Game restarted by the match admin' };

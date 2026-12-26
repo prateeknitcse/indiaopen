@@ -6,6 +6,7 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'Retry-After',
 };
 
 export default {
@@ -26,10 +27,8 @@ export default {
         { headers: CORS_HEADERS },
       );
     }
-    const matchId = url.searchParams.get('matchId') || 'demo';
-    // Route all requests for the live match room to its single Durable Object instance.
-    const roomName = url.pathname === '/ws' ? matchId : 'demo';
-    const stub = env.MATCH_ROOM.getByName(roomName);
+    // Always route to the single "demo" match room; it validates matchId and closes unknown sockets with 4404.
+    const stub = env.MATCH_ROOM.getByName('demo');
     return stub.fetch(req);
   },
 } satisfies ExportedHandler<Env>;
