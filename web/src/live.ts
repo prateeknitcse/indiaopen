@@ -1,3 +1,5 @@
+import { wsUrl } from './config';
+
 // Resilient WebSocket connection to /ws. On every (re)connect it sends the last seq it has,
 // so the server replays every missed ball, in order, before live ones.
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';
@@ -71,11 +73,10 @@ export class LiveConnection {
       return;
     }
     this.handlers.onStatus(this.attempt === 0 ? 'connecting' : 'reconnecting');
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const since = this.handlers.since();
     const query = new URLSearchParams({ matchId: this.matchId });
     if (since !== null) query.set('since', String(since));
-    const ws = new WebSocket(`${proto}//${location.host}/ws?${query}`);
+    const ws = new WebSocket(wsUrl(`/ws?${query}`));
     this.ws = ws;
 
     ws.onopen = () => {

@@ -2,7 +2,7 @@
 
 A real-time cricket match centre built for the moment millions of fans open the same screen in the same second. The score updates for everyone in milliseconds, a fan who loses network catches up without missing a ball, and the page stays alive with AI commentary on every delivery, over-by-over predictions, a moderated fan chat and "Ask the match" answers that come only from recorded data.
 
-**Live demo:** `<add your Render URL here>` · **Architecture and design decisions:** [ARCHITECTURE.md](ARCHITECTURE.md)
+**Live demo:** [https://krikbuzz-live-rouge-pi.vercel.app](https://krikbuzz-live-rouge-pi.vercel.app) · **API (Cloudflare Workers + Durable Objects):** [https://krikbuzz-live-api.krikbuzz-appmaster.workers.dev/api/health](https://krikbuzz-live-api.krikbuzz-appmaster.workers.dev/api/health) · **Architecture and design decisions:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 | Mobile match centre | Predictions | Ask the match | Desktop |
 | --- | --- | --- | --- |

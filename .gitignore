@@ -12,3 +12,5 @@ Thumbs.db
 !.vscode/extensions.json
 web/dev-dist/
 e2e-screenshots/
+.vercel/
+.wrangler/

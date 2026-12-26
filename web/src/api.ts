@@ -1,3 +1,5 @@
+import { apiUrl } from './config';
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -18,7 +20,7 @@ export function setAuthToken(token: string | null): void {
 export async function api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(path, {
+    res = await fetch(apiUrl(path), {
       method: init.method ?? 'GET',
       headers: {
         ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
